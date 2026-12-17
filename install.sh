@@ -30,24 +30,41 @@ set -euo pipefail
 # why this repository exists.
 REPO="neuralmux/installer"
 
-# --- Architecture detection ---
+# --- Platform detection ---
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m)
-case "$ARCH" in
-	x86_64|amd64)  ARCH="amd64"  ;;
-	aarch64|arm64) ARCH="arm64"  ;;
+case "$OS" in
+	linux)
+		case "$ARCH" in
+			x86_64|amd64)  ARCH="amd64"  ;;
+			aarch64|arm64) ARCH="arm64"  ;;
+			*)
+				echo "Unsupported architecture: $ARCH" >&2
+				echo "nmux supports linux/amd64 and linux/arm64." >&2
+				exit 1
+				;;
+		esac
+		ASSET="nmux-installer-linux-${ARCH}"
+		SUMS_NAME="checksums.txt"
+		;;
+	darwin)
+		case "$ARCH" in
+			x86_64|amd64|aarch64|arm64) ;;
+			*)
+				echo "Unsupported architecture: $ARCH" >&2
+				echo "nmux supports macOS arm64 and x86_64." >&2
+				exit 1
+				;;
+		esac
+		ASSET="nmux-installer-darwin-universal"
+		SUMS_NAME="checksums-darwin.txt"
+		;;
 	*)
-		echo "Unsupported architecture: $ARCH"
-		echo "nmux supports linux/amd64 and linux/arm64."
+		echo "Unsupported OS: $OS" >&2
+		echo "nmux supports Linux and macOS." >&2
 		exit 1
 		;;
 esac
-
-OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-if [[ "$OS" != "linux" ]]; then
-	echo "Unsupported OS: $OS"
-	echo "nmux-installer supports Linux only."
-	exit 1
-fi
 
 # --- Resolve the release ---
 #
@@ -101,21 +118,20 @@ TAG="$(resolve_tag)" || exit 1
 
 # --- Download ---
 BASE="https://github.com/${REPO}/releases/download/${TAG}"
-ASSET="nmux-installer-linux-${ARCH}"
 
 TMP=$(mktemp)
 SUMS=$(mktemp)
 trap 'rm -f "$TMP" "$SUMS"' EXIT
 
-echo "Downloading nmux-installer ${TAG} for linux/${ARCH}..."
+echo "Downloading nmux-installer ${TAG} for ${OS}/${ARCH}..." >&2
 if ! curl -fsSL -o "$TMP" "$BASE/$ASSET"; then
 	echo "Download failed: $BASE/$ASSET"
-	echo "Check that the binary exists for your architecture."
+	echo "Check that the binary exists for your platform."
 	exit 1
 fi
 
-if ! curl -fsSL -o "$SUMS" "$BASE/checksums.txt"; then
-	echo "Could not download checksums.txt from the same release."
+if ! curl -fsSL -o "$SUMS" "$BASE/$SUMS_NAME"; then
+	echo "Could not download ${SUMS_NAME} from the same release."
 	echo "Refusing to run an unverified installer."
 	exit 1
 fi
@@ -124,11 +140,29 @@ fi
 # would accept a line for a different file.
 expected=$(awk -v want="$ASSET" '$2 == want { print $1 }' "$SUMS")
 if [[ -z "$expected" ]]; then
-	echo "checksums.txt has no entry for $ASSET — refusing to run it."
+	echo "${SUMS_NAME} has no entry for $ASSET — refusing to run it."
 	exit 1
 fi
 
-actual=$(sha256sum "$TMP" | awk '{print $1}')
+# Linux has sha256sum; macOS ships shasum (and openssl is a fallback). The
+# digest is the same; only the tool differs.
+hash_file() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | awk '{print $1}'
+	elif command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 "$1" | awk '{print $1}'
+	elif command -v openssl >/dev/null 2>&1; then
+		openssl dgst -sha256 "$1" | awk '{print $NF}'
+	else
+		return 1
+	fi
+}
+
+if ! actual=$(hash_file "$TMP"); then
+	echo "No SHA-256 tool found (sha256sum, shasum, or openssl)." >&2
+	echo "Refusing to run an unverified installer." >&2
+	exit 1
+fi
 if [[ "$expected" != "$actual" ]]; then
 	echo "Checksum mismatch for $ASSET:"
 	echo "  expected $expected"
@@ -136,7 +170,7 @@ if [[ "$expected" != "$actual" ]]; then
 	echo "Refusing to run it."
 	exit 1
 fi
-echo "Checksum verified."
+echo "Checksum verified." >&2
 
 chmod +x "$TMP"
 
